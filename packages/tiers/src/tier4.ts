@@ -1,5 +1,5 @@
 import type { BrowserHandle } from "@trawl/browser"
-import { FINGERPRINT } from "@trawl/browser"
+import { FINGERPRINT, toPlaywrightProxy } from "@trawl/browser"
 import type { Cookie, TierResult } from "@trawl/types"
 import { waitForChallengeResolution } from "./challengeWait"
 import { detectChallengeType, hasImpervaChallenge, isCloudflarePage } from "./detect"
@@ -7,6 +7,7 @@ import { normalizeHtml } from "./html"
 import { waitForImpervaResolution } from "./impervaWait"
 import type { RouteLike } from "./sanitize"
 import { routeContinueOverrides } from "./sanitize"
+import { capturePageScreenshot } from "./screenshot"
 
 export interface Tier4Result extends TierResult {
   tier: 4
@@ -14,6 +15,7 @@ export interface Tier4Result extends TierResult {
   cookies?: Cookie[]
   userAgent?: string
   statusCode?: number
+  screenshot?: string
 }
 
 export async function runTier4(
@@ -24,6 +26,7 @@ export async function runTier4(
   extraHeaders?: Record<string, string>,
   method?: string,
   body?: string,
+  screenshot?: boolean,
 ): Promise<Tier4Result> {
   const start = Date.now()
 
@@ -37,7 +40,9 @@ export async function runTier4(
     // Camoufox handles fingerprinting at the C++ level — only the proxy needs to
     // be set at context creation (Playwright requires proxy at context init time).
     proxyContext = await handle.browser.newContext({
-      proxy: { server: proxyUrl },
+      // Split any `user:pass@` userinfo into Playwright's separate
+      // username/password fields — `proxy.server` alone won't authenticate.
+      proxy: toPlaywrightProxy(proxyUrl),
       viewport: null,
     })
     await proxyContext.addInitScript(() => {
@@ -117,6 +122,10 @@ export async function runTier4(
 
     await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {})
 
+    // Shot BEFORE html (see Tier 3): the screenshot's settle wait can outlast a
+    // slow-clearing challenge, so read html after it to keep verdict and image
+    // consistent, and let blocked outcomes carry an image too.
+    const shot = screenshot ? await capturePageScreenshot(page) : undefined
     const html = await page.content()
 
     if (html.length < 100) {
@@ -129,6 +138,9 @@ export async function runTier4(
         status: "blocked",
         durationMs: Date.now() - start,
         reason: "cloudflare-persistent",
+        html: normalizeHtml(html),
+        statusCode,
+        screenshot: shot,
       }
     }
 
@@ -138,6 +150,9 @@ export async function runTier4(
         status: "blocked",
         durationMs: Date.now() - start,
         reason: "imperva-persistent",
+        html: normalizeHtml(html),
+        statusCode,
+        screenshot: shot,
       }
     }
 
@@ -172,6 +187,7 @@ export async function runTier4(
       cookies,
       userAgent: await page.evaluate(() => navigator.userAgent).catch(() => FINGERPRINT.userAgent),
       statusCode,
+      screenshot: shot,
     }
   } catch (err) {
     return {

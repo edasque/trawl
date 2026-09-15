@@ -55,9 +55,31 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
     deps.onTierAttempt?.(r)
   }
 
-  // Tier 1: plain HTTP fetch
+  // Build a `blocked: true` ScrapeResult from a browser tier that rendered a page
+  // it couldn't clear. Lets the terminal failure path return the challenge wall's
+  // html + screenshot instead of throwing, so callers still get something to look
+  // at and judge (the benchmark's apples-to-apples run needs an image every time).
+  const blockedResult = (
+    r: { html?: string; screenshot?: string; userAgent?: string; statusCode?: number },
+    tier: 3 | 4,
+  ): ScrapeResult => ({
+    url: req.url,
+    html: r.html ? normalizeHtml(r.html) : "",
+    cookies: [],
+    userAgent: r.userAgent ?? FINGERPRINT.userAgent,
+    statusCode: r.statusCode ?? 0,
+    tier,
+    sessionCached: false,
+    timings,
+    totalMs: Date.now() - totalStart,
+    screenshot: r.screenshot,
+    blocked: true,
+  })
+
+  // Tier 1: plain HTTP fetch. Route it through the per-request proxy so the cheap
+  // path egresses on the same IP as the browser tiers rather than the server's own.
   if (!req.skipHttp && maxTier >= 1) {
-    const t1 = await runTier1(req.url, sanitizedHeaders, req.method, req.body)
+    const t1 = await runTier1(req.url, sanitizedHeaders, req.method, req.body, req.proxy)
     emit(t1)
     if (t1.status === "success" && t1.html !== undefined) {
       // Tier 1 doesn't acquire a browser (it's a plain HTTP fetch). Use a random fingerprint
@@ -85,8 +107,13 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
   const handle = await deps.acquireBrowser(domain)
 
   try {
-    // Tier 2: browser with cached session
-    const session = await deps.loadSession(domain)
+    // Tier 2: browser with cached session. Skip it when the caller supplied a
+    // per-request proxy: the cached session runs on the pool's shared context,
+    // which has no proxy set, so it would egress on the server's IP — and a
+    // cf_clearance cookie is bound to the IP that solved it, so replaying it from
+    // a different (proxied) egress fails anyway. Go straight to a fresh proxied
+    // Tier 3 context instead.
+    const session = req.proxy ? null : await deps.loadSession(domain)
     if (session && maxTier >= 2) {
       const remaining = maxTimeout - (Date.now() - totalStart)
       const t2 = await runTier2(req.url, handle, session, remaining, sanitizedHeaders, req.method, req.body)
@@ -129,7 +156,7 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
     let t3: Awaited<ReturnType<typeof runTier3>>
     for (let attempt = 0; ; attempt++) {
       const remaining3 = maxTimeout - (Date.now() - totalStart)
-      t3 = await runTier3(req.url, handle, remaining3, proxy3, sanitizedHeaders, req.method, req.body)
+      t3 = await runTier3(req.url, handle, remaining3, proxy3, sanitizedHeaders, req.method, req.body, req.screenshot)
 
       // Only flag the pool for a recycle when the upstream actively rejected the
       // browser's profile ("blocked"/"needs-js"). Successful solves preserve cookies,
@@ -170,6 +197,7 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
         timings,
         totalMs: Date.now() - totalStart,
         captchasSolved: t3.captchasSolved,
+        screenshot: t3.screenshot,
       }
     }
 
@@ -181,6 +209,9 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
     // supplied either per-request (req.proxy) or via the configured residential pool.
     let proxy4 = req.proxy ?? deps.residentialProxyPool?.next(domain)
     if (!proxy4) {
+      // No Tier 4 proxy to escalate to. If Tier 3 at least rendered the challenge
+      // wall, return that (with its screenshot) rather than throwing.
+      if (t3.html !== undefined || t3.screenshot) return blockedResult(t3, 3)
       throw new Error(
         `Tier 3 failed (${t3.reason ?? t3.status}). Set RESIDENTIAL_PROXY_URL (or pass a proxy per-request) to enable Tier 4 proxy escalation.`,
       )
@@ -190,7 +221,7 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
     for (let attempt = 0; ; attempt++) {
       console.log(`[orchestrator] Tier 4 via residential proxy: ${proxy4.replace(/\/\/[^@]*@/, "//**@")}`)
       const remaining4 = maxTimeout - (Date.now() - totalStart)
-      t4 = await runTier4(req.url, handle, remaining4, proxy4, sanitizedHeaders, req.method, req.body)
+      t4 = await runTier4(req.url, handle, remaining4, proxy4, sanitizedHeaders, req.method, req.body, req.screenshot)
 
       // Mirror Tier 3's recycle-on-suspect policy — only flag when the upstream
       // explicitly rejected the browser's profile.
@@ -225,9 +256,16 @@ export async function scrape(req: ScrapeRequest, deps: OrchestratorDeps): Promis
         sessionCached: false,
         timings,
         totalMs: Date.now() - totalStart,
+        screenshot: t4.screenshot,
       }
     }
 
+    // Every browser tier failed. If Tier 4 (else Tier 3) still rendered the
+    // challenge wall, return it with its screenshot and blocked:true instead of
+    // throwing; only a tier that rendered nothing (empty/nav error) has no page
+    // to hand back, so those still throw.
+    if (t4.html !== undefined || t4.screenshot) return blockedResult(t4, 4)
+    if (t3.html !== undefined || t3.screenshot) return blockedResult(t3, 3)
     throw new Error(`All tiers exhausted. Last failure: ${t4.reason ?? t4.status}`)
   } finally {
     deps.releaseBrowser(handle.id)

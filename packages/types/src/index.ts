@@ -23,6 +23,11 @@ export interface ScrapeRequest {
   body?: string
   // Per-request proxy override — bypasses the server-configured proxy pool for this call.
   proxy?: string
+  // When true, the browser tiers (2-4) capture a base64 JPEG viewport screenshot
+  // of the rendered page and return it as `ScrapeResult.screenshot`. Tier 1 (plain
+  // HTTP fetch, no browser) never produces one. Off by default — screenshots add
+  // latency and payload size.
+  screenshot?: boolean
 }
 
 export interface TierResult {
@@ -43,6 +48,11 @@ export interface ScrapeResult {
   timings: TierResult[]
   totalMs: number
   captchasSolved?: string[] // captcha types solved during this request (e.g. ['turnstile', 'recaptcha-v2'])
+  screenshot?: string // base64 JPEG of the rendered page, when requested (browser tiers only)
+  // True when every browser tier failed to clear the challenge but a page was
+  // still rendered — the returned html/screenshot is the challenge wall, not the
+  // real content. Callers judge the html; /v1 maps this back to a FlareSolverr error.
+  blocked?: boolean
 }
 
 export interface SessionData {

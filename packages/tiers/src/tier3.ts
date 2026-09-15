@@ -7,6 +7,7 @@ import { normalizeHtml } from "./html"
 import { waitForImpervaResolution } from "./impervaWait"
 import type { RouteLike } from "./sanitize"
 import { routeContinueOverrides } from "./sanitize"
+import { capturePageScreenshot } from "./screenshot"
 import { solvePageCaptchas } from "./solvers"
 
 export interface Tier3Result extends TierResult {
@@ -16,6 +17,7 @@ export interface Tier3Result extends TierResult {
   userAgent?: string
   statusCode?: number
   captchasSolved?: string[]
+  screenshot?: string
 }
 
 export async function runTier3(
@@ -26,6 +28,7 @@ export async function runTier3(
   extraHeaders?: Record<string, string>,
   method?: string,
   body?: string,
+  screenshot?: boolean,
 ): Promise<Tier3Result> {
   const start = Date.now()
 
@@ -115,6 +118,13 @@ export async function runTier3(
       captchasSolved = solveResult.solved
     }
 
+    // Screenshot BEFORE reading html: capturePageScreenshot waits for the page to
+    // settle (networkidle), and a CF interstitial can clear during that wait. If we
+    // read html first, a slow-clearing challenge yields stale challenge html while
+    // the screenshot shows the real page — the scrape then reads as "blocked" but
+    // looks solved. Capturing the shot first, then html, keeps them consistent (and
+    // lets blocked outcomes carry an image, symmetric with always-shot callers).
+    const shot = screenshot ? await capturePageScreenshot(page) : undefined
     const html = await page.content()
 
     // Empty shell means the browser got nothing — treat as a load failure
@@ -127,14 +137,30 @@ export async function runTier3(
       const pageTitle = await page.title().catch(() => "?")
       const pageUrl = page.url()
       console.log(`[tier3] cloudflare-persistent: url="${pageUrl}" title="${pageTitle}" html=${html.length}b`)
-      return { tier: 3, status: "blocked", durationMs: Date.now() - start, reason: "cloudflare-persistent" }
+      return {
+        tier: 3,
+        status: "blocked",
+        durationMs: Date.now() - start,
+        reason: "cloudflare-persistent",
+        html: normalizeHtml(html),
+        statusCode,
+        screenshot: shot,
+      }
     }
 
     if (hasImpervaChallenge(html)) {
       const pageTitle = await page.title().catch(() => "?")
       const pageUrl = page.url()
       console.log(`[tier3] imperva-persistent: url="${pageUrl}" title="${pageTitle}" html=${html.length}b`)
-      return { tier: 3, status: "blocked", durationMs: Date.now() - start, reason: "imperva-persistent" }
+      return {
+        tier: 3,
+        status: "blocked",
+        durationMs: Date.now() - start,
+        reason: "imperva-persistent",
+        html: normalizeHtml(html),
+        statusCode,
+        screenshot: shot,
+      }
     }
 
     const rawCookies = await freshCtx.cookies()
@@ -169,6 +195,7 @@ export async function runTier3(
       userAgent: await page.evaluate(() => navigator.userAgent).catch(() => FINGERPRINT.userAgent),
       statusCode,
       captchasSolved: captchasSolved.length > 0 ? captchasSolved : undefined,
+      screenshot: shot,
     }
   } catch (err) {
     return {
